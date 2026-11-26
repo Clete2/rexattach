@@ -1,0 +1,36 @@
+[package]
+name = "rexattach"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Attach an ordinary terminal (Ghostty, etc.) to a Rex session"
+license = "MIT"
+repository = "https://github.com/Clete2/rexattach"
+readme = "README.md"
+keywords = ["rex", "terminal", "multiplexer", "attach"]
+categories = ["command-line-utilities"]
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+libc = "0.2"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-std", "io-util", "signal", "sync", "time"] }
+tokio-tungstenite = "0.28"
+
+# Compile-time optimization only; nothing here changes how the program
+# behaves. Fat LTO optimizes across every crate as one program, and one codegen
+# unit lets LLVM see all of it at once. Panic strategy, overflow checks,
+# debug assertions and symbols all stay at Cargo's release defaults.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+
+[dev-dependencies]
+tempfile = "3.27.0"

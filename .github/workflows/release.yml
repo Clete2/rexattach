@@ -1,0 +1,162 @@
+name: Release
+
+# Every pull request and push is checked on macOS and Linux. A push to master
+# then builds release binaries for every target, and go-semantic-release turns
+# the conventional commits since the last tag into a version, a tag, release
+# notes and a GitHub release carrying the binaries. A push with no `feat:` or
+# `fix:` commits releases nothing.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN: rexattach
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+
+  get-version:
+    name: Get next version
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    outputs:
+      version: ${{ steps.semantic.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Semantic Release (dry run)
+        id: semantic
+        uses: go-semantic-release/action@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          allow-initial-development-versions: true
+          dry: true
+
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    needs: get-version
+    if: needs.get-version.outputs.version != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, cross: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, cross: true }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install cross
+        if: matrix.cross
+        run: cargo install cross --locked --git https://github.com/cross-rs/cross
+      - name: Stamp the release version
+        shell: bash
+        run: |
+          # The package's version is the first `version = ` at the start of a line.
+          perl -0pi -e 's/^version = ".*?"/version = "${{ needs.get-version.outputs.version }}"/m' Cargo.toml
+          grep -m1 '^version' Cargo.toml
+      - name: Build
+        shell: bash
+        run: |
+          if [ '${{ matrix.cross }}' = 'true' ]; then
+            cross build --release --target ${{ matrix.target }}
+          else
+            cargo build --release --target ${{ matrix.target }}
+          fi
+      - name: Check the binary
+        shell: bash
+        run: |
+          bin=target/${{ matrix.target }}/release/$BIN
+          file "$bin"
+          case "${{ matrix.target }}" in
+            "$(uname -m | sed s/arm64/aarch64/)"-*) "$bin" --version ;;
+            *) echo "not running a ${{ matrix.target }} binary on $(uname -m)" ;;
+          esac
+      - name: Package
+        shell: bash
+        run: |
+          name="$BIN-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/$BIN" README.md LICENSE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          cd dist
+          if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > "$name.tar.gz.sha256"
+          cat "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BIN }}-${{ matrix.target }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  release:
+    name: Create release
+    runs-on: ubuntu-latest
+    needs: [get-version, build]
+    if: needs.get-version.outputs.version != ''
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: List release assets
+        run: ls -la artifacts
+      - name: Semantic Release
+        id: semantic
+        uses: go-semantic-release/action@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          allow-initial-development-versions: true
+      - name: Check the version matches the binaries
+        if: steps.semantic.outputs.version != needs.get-version.outputs.version
+        run: |
+          echo "released ${{ steps.semantic.outputs.version }}, but built ${{ needs.get-version.outputs.version }}" >&2
+          exit 1
+      - name: Upload release assets
+        if: steps.semantic.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "v${{ steps.semantic.outputs.version }}" artifacts/* --clobber
