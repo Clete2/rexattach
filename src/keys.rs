@@ -135,6 +135,10 @@ impl Bindings {
         let mut i = 0;
         while i < keys.len() {
             let rest = &keys[i..];
+            if let Some(n) = reply_len(rest) {
+                i += n;
+                continue;
+            }
             if self.armed || self.help {
                 let key = &rest[..key_len(rest)];
                 i += key.len();
@@ -244,6 +248,72 @@ pub fn help(prefix: &Prefix) -> Vec<(String, &'static str)> {
     .map(|(k, what)| (format!("{p} {k}"), what))
     .chain([(format!("{p} {p}"), "type the prefix key itself")])
     .collect()
+}
+
+/// The length of the local terminal's reply to a query, if `keys` starts
+/// with one.
+///
+/// The program in the block writes queries (its colors, the cursor position,
+/// what the terminal supports) and they reach the local terminal too, which
+/// answers them on stdin. But the Rex server is the block's terminal and has
+/// already answered, so a second answer, arriving late after a round trip,
+/// is read by the program as typing: `gh`'s prompts fail on it. Replies are
+/// dropped, so the program sees what it would see with no client attached.
+///
+/// A reply is recognized only whole, as the terminal writes it in one go, so
+/// Alt-] or Alt-P, which also begin `ESC ]` and `ESC P`, are still typed.
+fn reply_len(keys: &[u8]) -> Option<usize> {
+    match keys {
+        // OSC (colors, clipboard), DCS (XTVERSION, DECRQSS, XTGETTCAP) and
+        // APC (kitty graphics) replies, ended by ST, or BEL for OSC.
+        [0x1b, intro @ (b']' | b'P' | b'_'), body @ ..] => {
+            let end = body.iter().position(|&b| b == 0x1b || b == 0x07)?;
+            let len = match &body[end..] {
+                [0x07, ..] if *intro == b']' => end + 3,
+                [0x1b, b'\\', ..] => end + 4,
+                _ => return None,
+            };
+            (end > 0).then_some(len)
+        }
+        [0x1b, b'[', ..] => {
+            let n = key_len(keys);
+            let (&fin, params) = keys[2..n].split_last()?;
+            if !(0x40..=0x7e).contains(&fin) {
+                return None;
+            }
+            let private = matches!(params.first(), Some(b'?' | b'>' | b'='));
+            let reply = match fin {
+                // DA1, DA2, DA3.
+                b'c' => private,
+                // DECRPM, for DECRQM.
+                b'y' => params.last() == Some(&b'$'),
+                // Device status, and color-scheme reports.
+                b'n' => true,
+                // The kitty keyboard protocol's flags.
+                b'u' => private,
+                // XTWINOPS reports: sizes and titles.
+                b't' => true,
+                b'R' => private || is_cursor_report(params),
+                _ => false,
+            };
+            reply.then_some(n)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `CSI params R` is a cursor position report. F3 with modifiers is
+/// `CSI 1 ; mods R` in the legacy encoding, which is also the report for row
+/// 1, columns 2 to 16, so those are taken as keys.
+fn is_cursor_report(params: &[u8]) -> bool {
+    let Some((row, col)) = std::str::from_utf8(params)
+        .ok()
+        .and_then(|p| p.split_once(';'))
+        .and_then(|(r, c)| Some((r.parse::<u32>().ok()?, c.parse::<u32>().ok()?)))
+    else {
+        return false;
+    };
+    !(row == 1 && (2..=16).contains(&col))
 }
 
 /// The length of the first key in `keys`: a whole CSI or SS3 sequence, a
@@ -536,6 +606,56 @@ mod tests {
         assert_eq!(b.feed(keys), [k(b"\x1b[57442;5u"), A(Action::Detach)]);
         // A release of the prefix on its own isn't the prefix.
         assert_eq!(b.feed(b"\x1b[98;5:3u"), [k(b"\x1b[98;5:3u")]);
+    }
+
+    #[test]
+    fn replies_to_queries_are_dropped() {
+        let mut b = ctrl_b();
+        for reply in [
+            &b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\"[..],
+            b"\x1b]10;rgb:dddd/dddd/dddd\x07",
+            b"\x1b]52;c;aGk=\x07",
+            b"\x1bP>|ghostty 1.2.0\x1b\\",
+            b"\x1bP1$r0m\x1b\\",
+            b"\x1b_Gi=1;OK\x1b\\",
+            b"\x1b[?62;22c",
+            b"\x1b[>1;10;0c",
+            b"\x1b[5;1R",
+            b"\x1b[1;1R",
+            b"\x1b[1;40R",
+            b"\x1b[?5;1;1R",
+            b"\x1b[?2026;2$y",
+            b"\x1b[0n",
+            b"\x1b[?997;1n",
+            b"\x1b[?0u",
+            b"\x1b[8;24;80t",
+        ] {
+            assert_eq!(b.feed(reply), [], "{reply:?}");
+        }
+        // Between keys, and between the prefix and its key.
+        assert_eq!(b.feed(b"a\x1b]11;rgb:0/0/0\x1b\\\x1b[5;1Rb"), [k(b"ab")]);
+        assert_eq!(b.feed(b"\x02\x1b[?62;22cd"), [A(Action::Detach)]);
+    }
+
+    #[test]
+    fn keys_that_look_like_replies_are_typed() {
+        let mut b = ctrl_b();
+        for key in [
+            // Alt-], Alt-P and Alt-_ on their own.
+            &b"\x1b]"[..],
+            b"\x1bP",
+            b"\x1b_",
+            // Ctrl-F3 and Shift-F3, which a report of row 1 would look like.
+            b"\x1b[1;5R",
+            b"\x1b[1;2R",
+            // Keys, focus, mouse and paste.
+            b"\x1b[99;5u",
+            b"\x1b[I",
+            b"\x1b[<0;10;5M",
+            b"\x1b[200~",
+        ] {
+            assert_eq!(b.feed(key), [k(key)], "{key:?}");
+        }
     }
 
     #[test]

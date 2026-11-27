@@ -227,6 +227,27 @@ async fn ctrl_c_and_escapes_are_typed_through() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_local_terminals_replies_are_not_typed() {
+    // The Rex server answers the block's queries; the local terminal's
+    // answers, arriving later, would be read as typing.
+    let mock = Mock::rex().await;
+    let m = mock.clone();
+    blocking(move || {
+        let mut pty = Pty::spawn(&m, &[], 24, 80);
+        pty.wait_for("REPAINTED-SCREEN");
+        pty.type_keys(b"a\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\\x1b[5;1R\x1b[?62;22cb");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while m.typed() != "ab" {
+            assert!(Instant::now() < deadline, "typed so far: {:?}", m.typed());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        pty.type_keys(b"\x02d");
+        assert!(pty.wait().success());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn prefix_prefix_types_the_prefix() {
     let mock = Mock::rex().await;
     let m = mock.clone();

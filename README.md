@@ -160,7 +160,7 @@ another machine.
 |---|---|
 | control | WebSocket `/api/control`, subprotocol `rex.control.v1`, JSON requests and events. Documented: `rex api list`, `rex api describe METHOD`. |
 | output | `data.connect` returns a ticket. Open WebSocket `/api/data` with subprotocol `rex.data.terminal.v1` and send `0x01` followed by the 16 ticket bytes. The server answers with a WELCOME (`0x81`…), then one `GHOSTSNP` libghostty snapshot, then the program's raw VT output, which is written straight to stdout. |
-| input | the terminal's `write` method, which takes raw bytes, escape sequences included |
+| input | the terminal's `write` method, which takes raw bytes, escape sequences included. The local terminal's replies to the program's queries (colors, cursor position, device attributes) are dropped, since the server's terminal has already answered them |
 | size | `session.own_block` (`take`), then the terminal's `resize` on every `SIGWINCH`. `session.disown_block` gives it back on moving to another pane |
 | panes | the keys call `session.focus_next_pane`, `focus_direction`, `focus_next_window`, `focus_previous_window` or `focus_window`. On every `session_view_changed`, `session.view` says which block is focused; when that changes, the client opens that block's stream instead |
 | hosts | `hosts.list`, `hosts.put` and `hosts.remove` on this machine's server |
