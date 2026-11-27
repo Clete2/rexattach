@@ -46,7 +46,7 @@ impl Control {
             "client": {
                 "kind": "cli",
                 "platform": "macos",
-                "name": "rexattach",
+                "name": "rexa",
                 "version": env!("CARGO_PKG_VERSION"),
             },
             "api_revision": API_REVISION,
@@ -122,7 +122,7 @@ impl Control {
 
     /// Call a server method and return its payload.
     pub async fn call(&self, method: &str, payload: Value) -> Result<Value> {
-        let id = format!("rexattach-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let id = format!("rexa-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         {
             let mut w = self.pending.lock().unwrap();
@@ -170,7 +170,7 @@ impl Control {
 
     /// Queue a request without waiting for the reply.
     pub fn send_nowait(&self, method: &str, payload: Value) {
-        let id = format!("rexattach-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let id = format!("rexa-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let req = json!({"type": "request", "id": id, "method": method, "payload": payload});
         let _ = self.out.send(Message::Text(req.to_string().into()));
     }

@@ -66,7 +66,12 @@ pub async fn open(sock: &Path, ticket: &str) -> Result<mpsc::UnboundedReceiver<F
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let reason = loop {
-            match conn.next().await {
+            let next = tokio::select! {
+                n = conn.next() => n,
+                // Dropping the receiver, as switching blocks does, closes the stream.
+                _ = tx.closed() => return,
+            };
+            match next {
                 Some(Ok(Message::Binary(b))) => {
                     if tx.send(classify(b.into())).is_err() {
                         return;

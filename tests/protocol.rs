@@ -25,7 +25,7 @@ async fn hello_identifies_the_client() {
     let (_ctl, _ev) = Control::connect(mock.sock()).await.unwrap();
     let hello = &mock.hellos()[0];
     assert_eq!(hello["type"], "hello");
-    assert_eq!(hello["client"]["name"], "rexattach");
+    assert_eq!(hello["client"]["name"], "rexa");
     assert_eq!(hello["client"]["kind"], "cli");
     assert_eq!(hello["api_revision"], 24);
 }
@@ -224,19 +224,25 @@ async fn blocks_resolve_within_the_session() {
     let mock = Mock::rex().await;
     let (ctl, _ev) = Control::connect(mock.sock()).await.unwrap();
     assert_eq!(
-        target::resolve_block(&ctl, SESSION, "shell").await.unwrap(),
+        target::resolve_block(&ctl, SESSION, "shell", &json!({}))
+            .await
+            .unwrap(),
         BLOCK
     );
     assert_eq!(
         mock.calls("target.resolve")[0]["context"]["session_id"],
         SESSION
     );
-    let err = target::resolve_block(&ctl, SESSION, "elsewhere")
+    let err = target::resolve_block(&ctl, SESSION, "elsewhere", &json!({}))
         .await
         .unwrap_err()
         .to_string();
     assert_eq!(err, "block \"elsewhere\" is in another session");
-    assert!(target::resolve_block(&ctl, SESSION, "nope").await.is_err());
+    assert!(
+        target::resolve_block(&ctl, SESSION, "nope", &mock.view())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -288,25 +294,22 @@ async fn session_completion() {
 #[tokio::test]
 async fn block_completion_is_scoped_to_the_session() {
     let mock = Mock::rex().await;
-    let got = complete::block_candidates(mock.sock(), Some("test"), "sh")
+    let got = complete::block_candidates(mock.sock(), Some("test"), "2")
         .await
         .unwrap();
     assert_eq!(
         got,
         vec![Candidate {
-            value: "shell".into(),
-            help: "window 1".into()
+            value: "2".into(),
+            help: "fish: ~/src, focused; window 2 \"work\"".into()
         }]
     );
-    assert_eq!(
-        mock.calls("target.complete")[0]["scope"]["session"],
-        SESSION
-    );
+    assert_eq!(mock.calls("session.attach")[0]["session_id"], SESSION);
     // With no session typed yet, the default session's blocks.
     let got = complete::block_candidates(mock.sock(), None, "")
         .await
         .unwrap();
-    assert_eq!(got.len(), 1);
+    assert_eq!(got.len(), 3);
     assert!(
         complete::block_candidates(mock.sock(), Some("nope"), "")
             .await

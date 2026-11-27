@@ -22,6 +22,8 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 pub const SESSION: &str = "session:00000000-0000-7000-8000-0000000a1b2c";
 pub const OTHER_SESSION: &str = "session:00000000-0000-7000-8000-000000999999";
 pub const BLOCK: &str = "block:00000000-0000-7000-8000-0000000d3e4f";
+/// A second pane, beside `BLOCK` in the same window.
+pub const BLOCK2: &str = "block:00000000-0000-7000-8000-0000000f00d2";
 pub const TICKET: [u8; 16] = *b"0123456789abcdef";
 /// What the fake terminal's `format` returns, split over `format` and one `blob_read`.
 pub const SCREEN: (&str, &str) = ("\x1b[HREPAINTED-", "SCREEN");
@@ -67,6 +69,10 @@ struct Inner {
     data_hellos: Mutex<Vec<Vec<u8>>>,
     events: broadcast::Sender<Value>,
     output: broadcast::Sender<Option<Vec<u8>>>,
+    /// The block the fake session has focused.
+    focus: Mutex<String>,
+    /// The fake server's saved hosts.
+    hosts: Mutex<Vec<Value>>,
 }
 
 impl Mock {
@@ -78,7 +84,7 @@ impl Mock {
 
     pub async fn start(handler: Handler, options: Options) -> Mock {
         let dir = tempfile::Builder::new()
-            .prefix("rexattach")
+            .prefix("rexa")
             .tempdir_in(short_tmp())
             .unwrap();
         let sock = dir.path().join("rex.sock");
@@ -93,6 +99,8 @@ impl Mock {
             data_hellos: Mutex::default(),
             events: broadcast::channel(64).0,
             output: broadcast::channel(256).0,
+            focus: Mutex::new(BLOCK.to_owned()),
+            hosts: Mutex::default(),
         }));
         let m = mock.clone();
         tokio::spawn(async move {
@@ -144,6 +152,49 @@ impl Mock {
             .iter()
             .filter_map(|a| a["data"].as_str().map(str::to_owned))
             .collect()
+    }
+
+    /// Everything typed into one block, joined.
+    pub fn typed_into(&self, block: &str) -> String {
+        self.calls("block.method")
+            .iter()
+            .filter(|p| p["method"] == "write" && p["block_id"] == block)
+            .filter_map(|p| p["args"]["data"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// Save a host, as `hosts.put` would.
+    pub fn put_host(&self, host: Value) {
+        self.0.hosts.lock().unwrap().push(host);
+    }
+
+    pub fn hosts(&self) -> Vec<Value> {
+        self.0.hosts.lock().unwrap().clone()
+    }
+
+    pub fn focus(&self) -> String {
+        self.0.focus.lock().unwrap().clone()
+    }
+
+    /// Focus another block, as another client would, and say so.
+    pub fn set_focus(&self, block: &str) {
+        *self.0.focus.lock().unwrap() = block.to_owned();
+        self.emit(
+            json!({"type": "session_event", "payload": {"session_id": SESSION,
+            "event": {"type": "session_view_changed", "payload": {"revision": 2}}}}),
+        );
+    }
+
+    /// The fake session's view: a first window, and a second holding the two
+    /// panes, which is active.
+    pub fn view(&self) -> Value {
+        json!({"session_id": SESSION, "label": "test", "active_window_id": "window:1",
+        "windows": [
+            {"window_id": "window:0", "label": "", "focused_block_id": "block:00000000-0000-7000-8000-000000a0a0a0",
+             "layers": [{"blocks": [{"block_id": "block:00000000-0000-7000-8000-000000a0a0a0", "label": ""}]}]},
+            {"window_id": "window:1", "label": "work", "focused_block_id": self.focus(),
+             "layers": [{"blocks": [{"block_id": BLOCK, "label": "shell"}, {"block_id": BLOCK2, "label": "logs"}]}]},
+        ]})
     }
 
     pub fn data_hellos(&self) -> Vec<Vec<u8>> {
@@ -327,6 +378,12 @@ pub fn fake_rex(m: &Mock, method: &str, p: &Value) -> Reply {
                     "shell" | "d3e4f" | BLOCK => {
                         json!({"query": q, "status": "resolved", "target": block_target()})
                     }
+                    "logs" => {
+                        let mut t = block_target();
+                        t["block_id"] = json!(BLOCK2);
+                        t["label"] = json!("logs");
+                        json!({"query": q, "status": "resolved", "target": t})
+                    }
                     "elsewhere" => {
                         let mut t = block_target();
                         t["session_id"] = json!(OTHER_SESSION);
@@ -375,22 +432,52 @@ pub fn fake_rex(m: &Mock, method: &str, p: &Value) -> Reply {
                 .collect();
             Reply::Ok(json!({"completions": completions}))
         }
-        "session.attach" => Reply::Ok(json!({"client_id": "client:test", "view": {
-        "session_id": SESSION, "label": "test", "active_window_id": "window:1",
-        "windows": [
-            {"window_id": "window:0", "focused_block_id": "block:not-this-one"},
-            {"window_id": "window:1", "focused_block_id": BLOCK},
-        ]}})),
-        "session.own_block" => {
-            Reply::Ok(json!({"blocks": [{"block_id": BLOCK, "owner": "client:test"}]}))
+        "session.attach" => Reply::Ok(json!({"client_id": "client:test", "view": m.view()})),
+        "session.view" => Reply::Ok(m.view()),
+        "hosts.list" => Reply::Ok(json!({"hosts": m.hosts(), "hash": "h"})),
+        "hosts.put" => {
+            let mut host = p["host"].clone();
+            let mut hosts = m.0.hosts.lock().unwrap();
+            if host.get("id").is_none() {
+                host["id"] = json!(format!("host:{}", hosts.len() + 1));
+            }
+            let label = host["label"].as_str().unwrap_or_default().to_lowercase();
+            if hosts.iter().any(|h| {
+                h["id"] != host["id"]
+                    && h["label"].as_str().unwrap_or_default().to_lowercase() == label
+            }) {
+                return Reply::Err("conflict", "a host already has that label");
+            }
+            hosts.retain(|h| h["id"] != host["id"]);
+            hosts.push(host.clone());
+            Reply::Ok(json!({"host": host, "hash": "h"}))
         }
+        "hosts.remove" => {
+            m.0.hosts.lock().unwrap().retain(|h| h["id"] != p["id"]);
+            Reply::Ok(json!({"hash": "h"}))
+        }
+        "session.list" => Reply::Ok(json!({"sessions": [
+            {"session_id": SESSION, "label": "test"},
+            {"session_id": OTHER_SESSION, "label": ""},
+        ]})),
+        "session.focus_next_pane" => {
+            m.set_focus(if m.focus() == BLOCK { BLOCK2 } else { BLOCK });
+            Reply::Ok(json!({"revision": 2}))
+        }
+        "session.own_block" | "session.disown_block" => Reply::Ok(json!({"blocks": []})),
         "data.connect" => Reply::Ok(json!({"ticket": ticket(), "expires_in_ms": 60000})),
         "block.method" => {
-            if p["block_id"] != BLOCK {
+            if p["block_id"] != BLOCK && p["block_id"] != BLOCK2 {
                 return Reply::Err("not_found", "no such block");
             }
             match p["method"].as_str().unwrap_or_default() {
                 "resize" => Reply::Ok(json!({})),
+                "process" if p["block_id"] == BLOCK => {
+                    Reply::Ok(json!({"foreground": {"name": "fish", "argv0": "-fish"}}))
+                }
+                "process" => Reply::Ok(json!({"foreground": {"name": "2.1.0", "argv0": "claude"}})),
+                "title" if p["block_id"] == BLOCK => Reply::Ok(json!({"title": "~/src"})),
+                "title" => Reply::Ok(json!({"title": "Fixing the tests"})),
                 "format" => Reply::Ok(json!({"content": SCREEN.0, "id": 7})),
                 "blob_read" if p["args"]["id"] == 7 => {
                     Reply::Ok(json!({"id": 7, "data": SCREEN.1, "total": 18, "eof": true}))
@@ -403,5 +490,72 @@ pub fn fake_rex(m: &Mock, method: &str, p: &Value) -> Reply {
             }
         }
         _ => Reply::Err("not_found", "unknown method"),
+    }
+}
+
+/// A fake `ssh` for tests, in a directory to put first on PATH. It logs its
+/// arguments to `log`, answers `rex server status` with `rex_sock`, stands in
+/// for a master connection with a plain file at its ControlPath, and
+/// "forwards" a socket by symlinking it.
+pub fn fake_ssh(dir: &Path, log: &Path, rex_sock: &Path) -> PathBuf {
+    let script = format!(
+        r#"#!/bin/sh
+echo "$*" >> '{log}'
+cp=""; op=""; fwd=""; master=no; bg=no; prev=""; last=""
+for a in "$@"; do
+  case "$prev" in
+    -o) case "$a" in ControlPath=*) cp="${{a#ControlPath=}}";; ControlMaster=yes) master=yes;; esac;;
+    -O) op="$a";;
+    -L) fwd="$a";;
+  esac
+  [ "$a" = -f ] && bg=yes
+  prev="$a"; last="$a"
+done
+case "$op" in
+  check) [ -e "$cp" ] && exit 0; exit 255;;
+  forward) ln -sf "${{fwd#*:}}" "${{fwd%%:*}}"; exit 0;;
+  cancel|exit) exit 0;;
+esac
+if [ "$master" = yes ]; then
+  : > "$cp"
+  [ "$bg" = yes ] && exit 0
+  while :; do sleep 1; done
+fi
+case "$last" in
+  *"rex server status --json"*) printf '{{"endpoint":"unix://%s"}}\n' '{sock}'; exit 0;;
+esac
+exit 255
+"#,
+        log = log.display(),
+        sock = rex_sock.display(),
+    );
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let ssh = bin.join("ssh");
+    std::fs::write(&ssh, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+/// PATH with `dir` first.
+pub fn path_with(dir: &Path) -> String {
+    format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+/// Remove the fake ssh's stand-ins for shared masters, which are plain files
+/// where real ones are sockets.
+pub fn clean_fake_masters() {
+    // SAFETY: getuid can't fail.
+    let uid = unsafe { libc::getuid() };
+    let dir = PathBuf::from(format!("/tmp/rexa-{uid}"));
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }

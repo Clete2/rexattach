@@ -2,14 +2,15 @@
 //!
 //! clap_complete's environment completion calls the binary again with
 //! `COMPLETE=<shell>` and the command line after `--`. The completers here
-//! read that command line for the socket and session already typed, ask the
-//! server's `target.complete`, and give up quietly after a moment if the
-//! server isn't there, so a Tab never hangs.
+//! read that command line for the server and session already typed, ask the
+//! server, and give up quietly after a moment if the server isn't there, so
+//! a Tab never hangs. A remote server is reached over ssh without prompts
+//! (see [`crate::link`]), and gets longer.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -17,11 +18,15 @@ use clap::builder::StyledStr;
 use clap_complete::engine::CompletionCandidate;
 use serde_json::{Value, json};
 
-use crate::cli::{self, SOCKET_ENV};
+use crate::cli::{self, SERVER_ENV, Server};
 use crate::control::Control;
+use crate::link::{self, Link, Use};
 use crate::target;
 
+/// How long to wait for this machine's server.
 const TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long to wait for a server over ssh, which may have to connect first.
+const REMOTE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// A completion: the text to insert and a short description.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,22 +35,69 @@ pub struct Candidate {
     pub help: String,
 }
 
+/// The command to complete with. After a session, `hosts` can't come any
+/// more, so it's hidden, which keeps clap from offering it as a pane.
+pub fn command() -> clap::Command {
+    use clap::CommandFactory;
+    let cmd = cli::Args::command();
+    let ctx = Context::from_words(&completion_words());
+    match ctx.session.as_deref() {
+        Some(s) if s != "hosts" => cmd.mut_subcommand("hosts", |c| c.hide(true)),
+        _ => cmd,
+    }
+}
+
+/// Sessions, and the default session's panes by number, since a lone number
+/// attaches to one of those.
 pub fn sessions(current: &OsStr) -> Vec<CompletionCandidate> {
     let ctx = Context::from_words(&completion_words());
     let prefix = current.to_string_lossy().into_owned();
-    block_on(async move {
-        let sock = ctx.socket()?;
-        session_candidates(&sock, &prefix).await
+    with_server(&ctx, async move |link| {
+        let mut all = session_candidates(&link.sock, &prefix).await?;
+        if prefix.is_empty() || target::is_number(&prefix) {
+            all.extend(
+                block_candidates(&link.sock, None, &prefix)
+                    .await
+                    .unwrap_or_default(),
+            );
+        }
+        Ok(all)
     })
 }
 
 pub fn blocks(current: &OsStr) -> Vec<CompletionCandidate> {
     let ctx = Context::from_words(&completion_words());
     let prefix = current.to_string_lossy().into_owned();
-    block_on(async move {
-        let sock = ctx.socket()?;
-        block_candidates(&sock, ctx.session.as_deref(), &prefix).await
+    let session = ctx.session.clone();
+    with_server(&ctx, async move |link| {
+        block_candidates(&link.sock, session.as_deref(), &prefix).await
     })
+}
+
+/// Saved hosts for `-S`, with where each is.
+pub fn hosts(current: &OsStr) -> Vec<CompletionCandidate> {
+    let prefix = current.to_string_lossy().to_lowercase();
+    finish(TIMEOUT, async move {
+        Ok(host_candidates(&link::saved_hosts().await?, &prefix))
+    })
+}
+
+/// Saved hosts' names alone, for `hosts remove`.
+pub fn host_labels(current: &OsStr) -> Vec<CompletionCandidate> {
+    hosts(current)
+}
+
+pub fn host_candidates(hosts: &[Value], prefix: &str) -> Vec<Candidate> {
+    hosts
+        .iter()
+        .filter_map(|h| {
+            let label = h["label"].as_str()?;
+            label.to_lowercase().starts_with(prefix).then(|| Candidate {
+                value: label.to_owned(),
+                help: h["endpoints"][0].as_str().unwrap_or_default().to_owned(),
+            })
+        })
+        .collect()
 }
 
 pub async fn session_candidates(sock: &Path, prefix: &str) -> Result<Vec<Candidate>> {
@@ -59,7 +111,8 @@ pub async fn session_candidates(sock: &Path, prefix: &str) -> Result<Vec<Candida
     Ok(candidates(&r))
 }
 
-/// Blocks in the named session, or in the default session if none is named.
+/// Panes in the named session, or in the default session if none is named,
+/// by number, with what each is running.
 pub async fn block_candidates(
     sock: &Path,
     session: Option<&str>,
@@ -67,13 +120,19 @@ pub async fn block_candidates(
 ) -> Result<Vec<Candidate>> {
     let (ctl, _events) = Control::connect(sock).await?;
     let (session_id, _) = target::resolve_session(&ctl, session.unwrap_or("")).await?;
-    let r = ctl
-        .call(
-            "target.complete",
-            json!({"kinds": ["block"], "prefix": prefix, "scope": {"session": session_id}}),
-        )
+    let attached = ctl
+        .call("session.attach", json!({"session_id": session_id}))
         .await?;
-    Ok(candidates(&r))
+    // Every block is asked, since a window is named after its focused pane.
+    let all = target::with_programs(&ctl, &session_id, target::blocks(&attached["view"])).await;
+    Ok(all
+        .into_iter()
+        .filter(|b| b.number.to_string().starts_with(prefix))
+        .map(|b| Candidate {
+            value: b.number.to_string(),
+            help: b.describe(),
+        })
+        .collect())
 }
 
 /// Turn a `target.complete` reply into candidates. Each thing is offered by
@@ -130,10 +189,38 @@ pub fn candidates(reply: &Value) -> Vec<Candidate> {
     out
 }
 
+/// Every session on the server and its panes, for `--help`, given the
+/// command line (for `--server`). `None` when the server doesn't answer in
+/// time.
+pub fn listing(words: &[String]) -> Option<String> {
+    let ctx = Context::from_words(words);
+    let server = ctx.server().ok()?;
+    let timeout = if server.is_remote() {
+        REMOTE_TIMEOUT
+    } else {
+        TIMEOUT
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(async {
+        tokio::time::timeout(timeout, async {
+            let link = link::open(&server, Use::Quiet).await?;
+            let (ctl, _events) = Control::connect(&link.sock).await?;
+            target::server_listing(&ctl).await
+        })
+        .await
+    })
+    .ok()?
+    .ok()
+    .filter(|l| !l.is_empty())
+}
+
 /// What's already on the command line being completed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Context {
-    pub socket: Option<PathBuf>,
+    pub server: Option<String>,
     pub session: Option<String>,
 }
 
@@ -158,16 +245,16 @@ impl Context {
             }
             match w {
                 "--" => positional_only = true,
-                "-S" | "--socket" => {
-                    ctx.socket = done.get(i).map(PathBuf::from);
+                "-S" | "--server" => {
+                    ctx.server = done.get(i).cloned();
                     i += 1;
                 }
-                "-b" | "--block" | "-e" | "--detach-key" => i += 1,
+                "-p" | "--prefix" => i += 1,
                 _ => {
-                    if let Some(v) = w.strip_prefix("--socket=") {
-                        ctx.socket = Some(v.into());
+                    if let Some(v) = w.strip_prefix("--server=") {
+                        ctx.server = Some(v.into());
                     } else if let Some(v) = w.strip_prefix("-S").filter(|v| !v.is_empty()) {
-                        ctx.socket = Some(v.into());
+                        ctx.server = Some(v.into());
                     }
                 }
             }
@@ -175,24 +262,58 @@ impl Context {
         ctx
     }
 
-    fn socket(&self) -> Result<PathBuf> {
-        let from_env = std::env::var_os(SOCKET_ENV)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        cli::socket_path(self.socket.clone().or(from_env))
+    /// The server the command line names, or the environment does.
+    pub fn server(&self) -> Result<Server> {
+        let from_env = std::env::var(SERVER_ENV).ok().filter(|s| !s.is_empty());
+        cli::server(self.server.clone().or(from_env).as_deref())
     }
 }
 
-/// The command line clap_complete passed after `--`.
+/// The command line clap_complete passed after `--`, up to the word under the
+/// cursor. Fish passes only that much; bash and zsh pass the whole line and
+/// say which word is under the cursor in `_CLAP_COMPLETE_INDEX`.
 fn completion_words() -> Vec<String> {
-    std::env::args_os()
+    let words: Vec<String> = std::env::args_os()
         .skip_while(|a| a != "--")
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
-        .collect()
+        .collect();
+    let index = std::env::var("_CLAP_COMPLETE_INDEX")
+        .ok()
+        .and_then(|i| i.parse().ok());
+    up_to_cursor(words, index)
 }
 
-fn block_on<F>(f: F) -> Vec<CompletionCandidate>
+/// The words before the cursor and the word under it.
+pub fn up_to_cursor(mut words: Vec<String>, index: Option<usize>) -> Vec<String> {
+    if let Some(i) = index {
+        // A cursor past the end is on a new, empty word.
+        words.resize(i + 1, String::new());
+    }
+    words
+}
+
+/// Reach the server the command line names, quietly, then complete from it.
+fn with_server<F>(ctx: &Context, f: F) -> Vec<CompletionCandidate>
+where
+    F: AsyncFnOnce(&Link) -> Result<Vec<Candidate>>,
+{
+    let Ok(server) = ctx.server() else {
+        return Vec::new();
+    };
+    let timeout = if server.is_remote() {
+        REMOTE_TIMEOUT
+    } else {
+        TIMEOUT
+    };
+    finish(timeout, async move {
+        let link = link::open(&server, Use::Quiet).await?;
+        f(&link).await
+    })
+}
+
+/// Run a completer for at most `timeout`, giving nothing if it fails.
+fn finish<F>(timeout: Duration, f: F) -> Vec<CompletionCandidate>
 where
     F: Future<Output = Result<Vec<Candidate>>>,
 {
@@ -202,7 +323,7 @@ where
     else {
         return Vec::new();
     };
-    let found = rt.block_on(async { tokio::time::timeout(TIMEOUT, f).await });
+    let found = rt.block_on(async { tokio::time::timeout(timeout, f).await });
     found
         .ok()
         .and_then(Result::ok)
@@ -297,25 +418,23 @@ mod tests {
     #[test]
     fn context_finds_the_session() {
         assert_eq!(
-            Context::from_words(&words("rexattach work -b "))
+            Context::from_words(&words("rexa work ")).session.as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            Context::from_words(&words("rexa --no-resize work "))
                 .session
                 .as_deref(),
             Some("work")
         );
         assert_eq!(
-            Context::from_words(&words("rexattach -b x work --block "))
+            Context::from_words(&words("rexa -p ^A work sh"))
                 .session
                 .as_deref(),
             Some("work")
         );
         assert_eq!(
-            Context::from_words(&words("rexattach -e ^Q work -b sh"))
-                .session
-                .as_deref(),
-            Some("work")
-        );
-        assert_eq!(
-            Context::from_words(&words("rexattach --no-resize -- -odd -b "))
+            Context::from_words(&words("rexa --no-resize -- -odd "))
                 .session
                 .as_deref(),
             Some("-odd")
@@ -323,26 +442,54 @@ mod tests {
     }
 
     #[test]
-    fn the_word_being_typed_is_not_context() {
+    fn hosts_complete_by_label() {
+        let hosts = [
+            json!({"label": "Devbox", "endpoints": ["ssh://me@devbox", "ssh://x"]}),
+            json!({"label": "nas", "endpoints": ["ssh://nas"]}),
+        ];
         assert_eq!(
-            Context::from_words(&words("rexattach wor")),
-            Context::default()
+            host_candidates(&hosts, "dev"),
+            [Candidate {
+                value: "Devbox".into(),
+                help: "ssh://me@devbox".into()
+            }]
         );
-        assert_eq!(Context::from_words(&words("rexattach")), Context::default());
+        assert_eq!(host_candidates(&hosts, "").len(), 2);
+    }
+
+    #[test]
+    fn words_after_the_cursor_are_ignored() {
+        // zsh and bash pass the whole line: `rexa | work` with the cursor
+        // on the first word.
+        let w = up_to_cursor(words("rexa  work"), Some(1));
+        assert_eq!(w, ["rexa", ""]);
+        assert_eq!(Context::from_words(&w), Context::default());
+        // `rexa work |`, the cursor on a word not typed yet.
+        let w = up_to_cursor(words("rexa work"), Some(2));
+        assert_eq!(w, ["rexa", "work", ""]);
+        assert_eq!(Context::from_words(&w).session.as_deref(), Some("work"));
+        // Fish passes only what's before the cursor, and no index.
+        assert_eq!(up_to_cursor(words("rexa work "), None), words("rexa work "));
+    }
+
+    #[test]
+    fn the_word_being_typed_is_not_context() {
+        assert_eq!(Context::from_words(&words("rexa wor")), Context::default());
+        assert_eq!(Context::from_words(&words("rexa")), Context::default());
         assert_eq!(Context::from_words(&[]), Context::default());
     }
 
     #[test]
-    fn context_finds_the_socket() {
+    fn context_finds_the_server() {
         for line in [
-            "rexattach -S /a.sock -b ",
-            "rexattach --socket /a.sock -b ",
-            "rexattach --socket=/a.sock -b ",
-            "rexattach -S/a.sock -b ",
+            "rexa -S /a.sock work ",
+            "rexa --server /a.sock work ",
+            "rexa --server=/a.sock work ",
+            "rexa -S/a.sock work ",
         ] {
             assert_eq!(
-                Context::from_words(&words(line)).socket,
-                Some(PathBuf::from("/a.sock")),
+                Context::from_words(&words(line)).server.as_deref(),
+                Some("/a.sock"),
                 "{line}"
             );
         }

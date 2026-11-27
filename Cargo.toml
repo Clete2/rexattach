@@ -11,6 +11,10 @@ keywords = ["rex", "terminal", "multiplexer", "attach"]
 categories = ["command-line-utilities"]
 publish = false
 
+[[bin]]
+name = "rexa"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
@@ -19,7 +23,7 @@ clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 libc = "0.2"
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-std", "io-util", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-std", "io-util", "process", "signal", "sync", "time"] }
 tokio-tungstenite = "0.28"
 
 # Compile-time optimization only; nothing here changes how the program

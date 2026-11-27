@@ -2,18 +2,20 @@
 //! terminal's keys into the block, and keep the block's size in step.
 
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, Stdout};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::cli::{self, Args};
 use crate::control::Control;
 use crate::data::{self, Frame};
-use crate::keys::{DetachKey, Utf8Buf};
+use crate::keys::{self, Action, Bindings, Input, Prefix, Utf8Buf};
+use crate::link;
 use crate::target;
 use crate::tty;
 
@@ -42,26 +44,204 @@ enum Exit {
     Failed(anyhow::Error),
 }
 
+/// What the input task tells the attach loop.
+enum Ui {
+    Exit(Exit),
+    Action(Action),
+}
+
+/// The block on screen, and its output.
+struct Shown {
+    bid: String,
+    frames: mpsc::UnboundedReceiver<Frame>,
+}
+
+/// The attach loop's state.
+struct Attach {
+    ctl: Arc<Control>,
+    sock: PathBuf,
+    sid: String,
+    label: String,
+    resize: bool,
+    size: tty::Size,
+    shown: Shown,
+    /// The block the session last had focused. The client switches when that
+    /// changes, so a block named on the command line stays on screen until then.
+    focus: Option<String>,
+    target: watch::Sender<String>,
+    help: bool,
+    prefix: Prefix,
+    out: Stdout,
+}
+
 /// Attach and run until detached. Returns the line to print afterwards.
 pub async fn run(args: Args) -> Result<String> {
     tty::ensure_terminal()?;
-    let sock = cli::socket_path(args.socket)?;
+    let server = cli::server(args.server.as_deref())?;
+    // Over ssh, this is where ssh asks for a password, before the terminal
+    // goes raw. The tunnel lasts as long as `link`.
+    let link = link::open(&server, link::Use::Attach).await?;
+    let sock = link.sock.clone();
 
     let (ctl, mut events) = Control::connect(&sock).await?;
+    // A lone number is a pane in the default session: `rexa 2`.
+    let (session, block) = match (args.session, args.block) {
+        (Some(s), None) if target::is_number(&s) => (None, Some(s)),
+        named => named,
+    };
     let (session_id, label) =
-        target::resolve_session(&ctl, args.session.as_deref().unwrap_or("")).await?;
+        target::resolve_session(&ctl, session.as_deref().unwrap_or("")).await?;
+    let label = if server.is_remote() {
+        format!("{label} on {}", link.name)
+    } else {
+        label
+    };
     let attached = ctl
         .call("session.attach", json!({"session_id": session_id}))
         .await?;
-    let block_id = match &args.block {
-        Some(b) => target::resolve_block(&ctl, &session_id, b).await?,
+    let block_id = match &block {
+        Some(b) => target::resolve_block(&ctl, &session_id, b, &attached["view"]).await?,
         None => target::focused_block(&attached["view"])?,
     };
-    let (sid, bid) = (session_id.as_str(), block_id.as_str());
 
     let resize = !args.no_resize;
-    let mut size = tty::size()?;
-    if resize {
+    let size = tty::size()?;
+    let frames = open_block(&ctl, &sock, &session_id, &block_id, resize.then_some(size)).await?;
+
+    let raw = tty::RawMode::enter()?;
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<Ui>();
+    let (target, target_rx) = watch::channel(block_id.clone());
+    spawn_input(
+        ctl.clone(),
+        session_id.clone(),
+        target_rx,
+        args.prefix.clone(),
+        ui_tx,
+    );
+    let mut winch = signal(SignalKind::window_change())?;
+
+    let mut a = Attach {
+        ctl,
+        sock,
+        sid: session_id,
+        label,
+        resize,
+        size,
+        shown: Shown {
+            bid: block_id,
+            frames,
+        },
+        focus: target::focused_block(&attached["view"]).ok(),
+        target,
+        help: false,
+        prefix: args.prefix,
+        out: tokio::io::stdout(),
+    };
+
+    let exit = loop {
+        tokio::select! {
+            f = a.shown.frames.recv() => match f {
+                Some(Frame::Output(b)) => {
+                    if !a.help {
+                        a.out.write_all(&b).await?;
+                        a.out.flush().await?;
+                    }
+                }
+                Some(Frame::Snapshot) => {
+                    if a.help {
+                        continue;
+                    }
+                    if let Err(e) = a.repaint().await {
+                        break Exit::Failed(e);
+                    }
+                    // Output that arrived while `format` ran is already in the
+                    // repaint; drawing it again would duplicate it.
+                    let mut ended = None;
+                    while let Ok(f) = a.shown.frames.try_recv() {
+                        if let Frame::Closed(r) = f {
+                            ended = Some(r);
+                            break;
+                        }
+                    }
+                    if let Some(r) = ended
+                        && let Some(exit) = a.block_ended(r).await
+                    {
+                        break exit;
+                    }
+                }
+                Some(Frame::Closed(r)) => if let Some(exit) = a.block_ended(r).await {
+                    break exit;
+                },
+                None => if let Some(exit) = a.block_ended(String::new()).await {
+                    break exit;
+                },
+            },
+            _ = winch.recv() => {
+                if let Ok(s) = tty::size() {
+                    if a.resize && s != a.size {
+                        a.ctl.send_nowait(
+                            "block.method",
+                            json!({"session_id": a.sid, "block_id": a.shown.bid, "method": "resize", "args": size_args(s)}),
+                        );
+                    }
+                    a.size = s;
+                    if a.help {
+                        a.draw_help().await?;
+                    }
+                }
+            }
+            ev = events.recv() => match ev {
+                Some(ev) => {
+                    if target::view_changed(&ev, &a.sid) {
+                        if let Err(e) = a.follow_focus().await {
+                            break Exit::Failed(e);
+                        }
+                    } else if let Some(why) = target::ends_attachment(&ev, &a.sid, &a.shown.bid) {
+                        let why = why.to_owned();
+                        if let Some(exit) = a.block_ended(why).await {
+                            break exit;
+                        }
+                    }
+                }
+                None => break Exit::Failed(anyhow!("lost the connection to the Rex server")),
+            },
+            ui = ui_rx.recv() => match ui {
+                Some(Ui::Action(action)) => {
+                    if let Err(e) = a.act(action).await {
+                        break Exit::Failed(e);
+                    }
+                }
+                Some(Ui::Exit(x)) => break x,
+                None => break Exit::Detached,
+            },
+        }
+    };
+
+    let mut out = a.out;
+    out.write_all(RESET_ON_DETACH).await?;
+    out.write_all(b"\r\n").await?;
+    out.flush().await?;
+    drop(raw);
+
+    let label = a.label;
+    match exit {
+        Exit::Detached => Ok(format!("[detached from {label}]")),
+        Exit::Ended(r) if r.is_empty() => Ok(format!("[the terminal in {label} ended]")),
+        Exit::Ended(r) => Ok(format!("[the terminal in {label} ended: {r}]")),
+        Exit::Failed(e) => Err(e),
+    }
+}
+
+/// Take a block (unless `size` is `None`), size it to this terminal, and open
+/// its output stream.
+async fn open_block(
+    ctl: &Control,
+    sock: &Path,
+    sid: &str,
+    bid: &str,
+    size: Option<tty::Size>,
+) -> Result<mpsc::UnboundedReceiver<Frame>> {
+    if let Some(size) = size {
         ctl.call(
             "session.own_block",
             json!({"session_id": sid, "block_ids": [bid], "mode": "take"}),
@@ -70,7 +250,6 @@ pub async fn run(args: Args) -> Result<String> {
         ctl.block_method(sid, bid, "resize", size_args(size))
             .await?;
     }
-
     let ticket = ctl
         .call(
             "data.connect",
@@ -80,79 +259,173 @@ pub async fn run(args: Args) -> Result<String> {
     let ticket = ticket["ticket"]
         .as_str()
         .context("data.connect returned no ticket")?;
-    let mut frames = data::open(&sock, ticket).await?;
+    data::open(sock, ticket).await
+}
 
-    let raw = tty::RawMode::enter()?;
-    let mut out = tokio::io::stdout();
-    let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<Exit>();
-    spawn_input(
-        ctl.clone(),
-        session_id.clone(),
-        block_id.clone(),
-        args.detach_key,
-        exit_tx,
-    );
-    let mut winch = signal(SignalKind::window_change())?;
+impl Attach {
+    async fn view(&self) -> Result<Value> {
+        self.ctl
+            .call("session.view", json!({"session_id": self.sid}))
+            .await
+    }
 
-    let exit = loop {
-        tokio::select! {
-            f = frames.recv() => match f {
-                Some(Frame::Output(b)) => {
-                    out.write_all(&b).await?;
-                    out.flush().await?;
-                }
-                Some(Frame::Snapshot) => {
-                    if let Err(e) = repaint(&ctl, sid, bid, &mut out).await {
-                        break Exit::Failed(e);
-                    }
-                    // Output that arrived while `format` ran is already in the
-                    // repaint; drawing it again would duplicate it.
-                    let mut ended = None;
-                    while let Ok(f) = frames.try_recv() {
-                        if let Frame::Closed(r) = f {
-                            ended = Some(r);
-                            break;
-                        }
-                    }
-                    if let Some(r) = ended {
-                        break Exit::Ended(r);
-                    }
-                }
-                Some(Frame::Closed(r)) => break Exit::Ended(r),
-                None => break Exit::Ended(String::new()),
-            },
-            _ = winch.recv() => {
-                if let Ok(s) = tty::size() {
-                    if resize && s != size {
-                        ctl.send_nowait(
-                            "block.method",
-                            json!({"session_id": sid, "block_id": bid, "method": "resize", "args": size_args(s)}),
-                        );
-                    }
-                    size = s;
+    /// Show whichever block the session now has focused, if that changed.
+    async fn follow_focus(&mut self) -> Result<()> {
+        let view = self.view().await?;
+        let focus = target::focused_block(&view).ok();
+        if focus.is_some() && focus != self.focus {
+            self.focus.clone_from(&focus);
+            if let Some(bid) = focus
+                && bid != self.shown.bid
+            {
+                self.show(bid).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Put another block on screen. Its stream's snapshot repaints the screen.
+    async fn show(&mut self, bid: String) -> Result<()> {
+        let frames = open_block(
+            &self.ctl,
+            &self.sock,
+            &self.sid,
+            &bid,
+            self.resize.then_some(self.size),
+        )
+        .await?;
+        let old = std::mem::replace(&mut self.shown, Shown { bid, frames });
+        if self.resize {
+            self.ctl.send_nowait(
+                "session.disown_block",
+                json!({"session_id": self.sid, "block_ids": [old.bid]}),
+            );
+        }
+        self.target.send_replace(self.shown.bid.clone());
+        Ok(())
+    }
+
+    /// The shown block is gone. Like tmux, move to the block the session
+    /// focuses instead, and end only when there's none left.
+    async fn block_ended(&mut self, reason: String) -> Option<Exit> {
+        let next = match self.view().await {
+            Ok(view) => target::focused_block(&view).ok(),
+            Err(_) => None,
+        };
+        match next {
+            Some(bid) if bid != self.shown.bid => {
+                self.focus = Some(bid.clone());
+                match self.show(bid).await {
+                    Ok(()) => None,
+                    Err(_) => Some(Exit::Ended(reason)),
                 }
             }
-            ev = events.recv() => match ev {
-                Some(ev) => if let Some(why) = target::ends_attachment(&ev, sid, bid) {
-                    break Exit::Ended(why.into());
-                },
-                None => break Exit::Failed(anyhow!("lost the connection to the Rex server")),
-            },
-            x = exit_rx.recv() => break x.unwrap_or(Exit::Detached),
+            _ => Some(Exit::Ended(reason)),
         }
-    };
-
-    out.write_all(RESET_ON_DETACH).await?;
-    out.write_all(b"\r\n").await?;
-    out.flush().await?;
-    drop(raw);
-
-    match exit {
-        Exit::Detached => Ok(format!("[detached from {label}]")),
-        Exit::Ended(r) if r.is_empty() => Ok(format!("[the terminal in {label} ended]")),
-        Exit::Ended(r) => Ok(format!("[the terminal in {label} ended: {r}]")),
-        Exit::Failed(e) => Err(e),
     }
+
+    async fn act(&mut self, action: Action) -> Result<()> {
+        let sid = self.sid.clone();
+        let call = match action {
+            Action::Detach => return Ok(()),
+            Action::Help => {
+                self.help = true;
+                return self.draw_help().await;
+            }
+            Action::CloseHelp => {
+                self.help = false;
+                return self.repaint().await;
+            }
+            Action::NextPane => (
+                "session.focus_next_pane",
+                json!({"session_id": sid, "wrap": true}),
+            ),
+            Action::Pane(d) => (
+                "session.focus_direction",
+                json!({"session_id": sid, "direction": d.name(), "wrap": true}),
+            ),
+            Action::NextWindow => (
+                "session.focus_next_window",
+                json!({"session_id": sid, "wrap": true}),
+            ),
+            Action::PreviousWindow => (
+                "session.focus_previous_window",
+                json!({"session_id": sid, "wrap": true}),
+            ),
+            Action::Window(i) => match target::window_at(&self.view().await?, i) {
+                Some(w) => (
+                    "session.focus_window",
+                    json!({"session_id": sid, "window_id": w}),
+                ),
+                None => return self.bell().await,
+            },
+        };
+        if self.ctl.call(call.0, call.1).await.is_err() {
+            return self.bell().await;
+        }
+        self.follow_focus().await
+    }
+
+    async fn bell(&mut self) -> Result<()> {
+        self.out.write_all(b"\x07").await?;
+        self.out.flush().await?;
+        Ok(())
+    }
+
+    /// Redraw the whole screen from the server's copy of the terminal.
+    async fn repaint(&mut self) -> Result<()> {
+        repaint(&self.ctl, &self.sid, &self.shown.bid, &mut self.out).await
+    }
+
+    async fn draw_help(&mut self) -> Result<()> {
+        let shown = match self.view().await {
+            Ok(v) => target::with_programs(&self.ctl, &self.sid, target::blocks(&v))
+                .await
+                .into_iter()
+                .find(|b| b.block_id == self.shown.bid),
+            Err(_) => None,
+        };
+        let page = help_page(&self.prefix, &self.label, shown.as_ref(), self.size);
+        self.out.write_all(RESET_BEFORE_REPAINT).await?;
+        self.out.write_all(page.as_bytes()).await?;
+        self.out.flush().await?;
+        Ok(())
+    }
+}
+
+/// The help page, drawn over the whole screen.
+pub fn help_page(
+    prefix: &Prefix,
+    label: &str,
+    shown: Option<&target::BlockInfo>,
+    size: tty::Size,
+) -> String {
+    let mut lines = vec![format!("\x1b[1mrexa\x1b[0m  session {label}")];
+    if let Some(b) = shown {
+        let mut line = format!("pane {}", b.number);
+        let what = b.summary();
+        if !what.is_empty() {
+            line.push_str(&format!(": {what}"));
+        }
+        if b.windows > 1 {
+            line.push_str(&format!(", in {}", b.window_heading()));
+        }
+        lines.push(line);
+    }
+    lines.push(String::new());
+    let keys = keys::help(prefix);
+    let width = keys.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (k, what) in keys {
+        lines.push(format!("  \x1b[1m{k:width$}\x1b[0m  {what}"));
+    }
+    lines.push(String::new());
+    lines.push("\x1b[2mPress any key to close.\x1b[0m".into());
+    let top = (usize::from(size.rows).saturating_sub(lines.len()) / 2).max(1);
+    let mut page = String::from("\x1b[?25l");
+    for (i, line) in lines.iter().enumerate() {
+        page.push_str(&format!("\x1b[{};3H{line}", top + i));
+    }
+    page
 }
 
 /// Redraw the whole screen from the server's copy of the terminal.
@@ -207,14 +480,15 @@ pub fn format_args() -> Value {
     })
 }
 
-/// Read keystrokes and type them into the block, one `write` at a time so they
-/// stay in order; keys that arrive during a write go out together in the next.
+/// Read keystrokes and type them into the shown block, one `write` at a time
+/// so they stay in order; keys that arrive during a write go out together in
+/// the next. Prefix bindings go to the attach loop.
 fn spawn_input(
     ctl: Arc<Control>,
     sid: String,
-    bid: String,
-    detach: DetachKey,
-    exit: mpsc::UnboundedSender<Exit>,
+    target: watch::Receiver<String>,
+    prefix: Prefix,
+    ui: mpsc::UnboundedSender<Ui>,
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -234,26 +508,40 @@ fn spawn_input(
 
     tokio::spawn(async move {
         let mut utf8 = Utf8Buf::default();
+        let mut bindings = Bindings::new(prefix);
         while let Some(mut chunk) = rx.recv().await {
             while let Ok(more) = rx.try_recv() {
                 chunk.extend_from_slice(&more);
             }
-            let (keys, detached) = detach.split(&chunk);
-            let text = utf8.push(keys);
-            if !text.is_empty()
-                && let Err(e) = ctl
-                    .block_method(&sid, &bid, "write", json!({"data": text}))
-                    .await
-            {
-                let _ = exit.send(Exit::Failed(e));
-                return;
-            }
-            if detached {
-                let _ = exit.send(Exit::Detached);
-                return;
+            for input in bindings.feed(&chunk) {
+                match input {
+                    Input::Keys(keys) => {
+                        let text = utf8.push(&keys);
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let bid = target.borrow().clone();
+                        if let Err(e) = ctl
+                            .block_method(&sid, &bid, "write", json!({"data": text}))
+                            .await
+                        {
+                            let _ = ui.send(Ui::Exit(Exit::Failed(e)));
+                            return;
+                        }
+                    }
+                    Input::Action(Action::Detach) => {
+                        let _ = ui.send(Ui::Exit(Exit::Detached));
+                        return;
+                    }
+                    Input::Action(a) => {
+                        if ui.send(Ui::Action(a)).is_err() {
+                            return;
+                        }
+                    }
+                }
             }
         }
-        let _ = exit.send(Exit::Detached);
+        let _ = ui.send(Ui::Exit(Exit::Detached));
     });
 }
 
